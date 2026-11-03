@@ -12,6 +12,7 @@ pre_qualification_procedures = (
     'competitiveDialogueEU',
     'esco',
     'closeFrameworkAgreementUA',
+    'openTendering',
 )
 qualification_procedures = (
     'aboveThreshold',
@@ -23,6 +24,7 @@ qualification_procedures = (
     'esco',
     'closeFrameworkAgreementUA',
     'simple.defense',
+    'openTendering',
 )
 qualification_procedures_limited = (
     'reporting',
