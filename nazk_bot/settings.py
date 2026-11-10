@@ -8,6 +8,7 @@ nazk_procedures = (
     'esco',
     'closeFrameworkAgreementUA',
     'simple.defense',
+    'openTendering',
 )
 
 EDRPOU_LEN = 8
