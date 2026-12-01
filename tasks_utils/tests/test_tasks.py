@@ -1,8 +1,8 @@
 from environment_settings import (
-    API_HOST, API_TOKEN, API_VERSION, DS_HOST, DS_USER, DS_PASSWORD, CONNECT_TIMEOUT,
-    READ_TIMEOUT,
+    API_HOST, API_TOKEN, API_VERSION, PUBLIC_API_HOST, DS_HOST, DS_USER, DS_PASSWORD, CONNECT_TIMEOUT,
+    READ_TIMEOUT, DEFAULT_RETRY_AFTER,
 )
-from tasks_utils.tasks import attach_doc_to_tender, upload_to_doc_service
+from tasks_utils.tasks import attach_doc_to_tender, attach_evidence, upload_to_doc_service
 from celery.exceptions import Retry
 from unittest.mock import patch, MagicMock
 import requests
@@ -150,9 +150,10 @@ class AttachToTenderTestCase(unittest.TestCase):
             }
         )
 
+    @patch("tasks_utils.tasks.attach_evidence")
     @patch("tasks_utils.tasks.save_task_result")
     @patch("tasks_utils.tasks.get_task_result")
-    def test_success(self, get_task_result_mock, save_task_result_mock):
+    def test_success(self, get_task_result_mock, save_task_result_mock, attach_evidence_mock):
         get_task_result_mock.return_value = None
         tender_id = "a" * 32
         item_name = "award"
@@ -161,14 +162,18 @@ class AttachToTenderTestCase(unittest.TestCase):
             "url": "https://public-docs-sandbox.prozorro.gov.ua/get/3b29ac3b11164f3891e9439cab29053e?KeyID=9d92c6f9&Signature=dbLdN7Jw%252Bj%2F8OYGw57MtydmBpdhsjSMH1KKJwhvg8VWKSRb%252By%2Fmi5mImwBViHcGAwFe5wHu09vbGPIuCQQTIAw%253D%253D",
             "title": "26591010101017J1603101100000000111220172659.KVT",
             "hash": "md5:73ab99ea2d04a128ac0220ac7bb517b7",
-            "format": "text/plain"
+            "format": "text/plain",
+            "documentType": "registerUSR",
         }
 
         with patch("tasks_utils.tasks.requests") as requests_mock:
             requests_mock.head.return_value = MagicMock(
                 status_code=200, cookies={"SERVER_ID": "YOUR_MOMS_LAPTOP"}
             )
-            requests_mock.post.return_value = MagicMock(status_code=201)
+            requests_mock.post.return_value = MagicMock(
+                status_code=201,
+                json=lambda: {"data": {"id": "document_id"}},
+            )
 
             attach_doc_to_tender(data=data, tender_id=tender_id, item_name=item_name, item_id=item_id)
 
@@ -204,6 +209,11 @@ class AttachToTenderTestCase(unittest.TestCase):
             attach_doc_to_tender,
             True,
             (data, tender_id, item_name, item_id)
+        )
+        attach_evidence_mock.delay.assert_called_once_with(
+            tender_id=tender_id,
+            award_id=item_id,
+            document_id="document_id",
         )
 
     @patch("tasks_utils.tasks.save_task_result")
@@ -448,3 +458,176 @@ class DSUploadTestCase(unittest.TestCase):
             file_data,
             (name, data, doc_type, tender_id, item_name, item_id)
         )
+
+
+def _tender_with_requirement_response(document_type="registerUSR", evidences=None):
+    return {
+        "awards": [{
+            "id": "award_id",
+            "bid_id": "bid_id",
+            "documents": [{"id": "document_id", "title": "edr.yaml", "documentType": document_type}],
+        }],
+        "bids": [{
+            "id": "bid_id",
+            "requirementResponses": [{
+                "id": "rr_id",
+                "requirement": {"id": "requirement_id"},
+                "evidences": evidences,
+            }],
+        }],
+        "criteria": [{
+            "classification": {"id": "CRITERION.EXCLUSION.NATIONAL.OTHER"},
+            "requirementGroups": [{
+                "requirements": [{"id": "requirement_id"}],
+            }],
+        }],
+    }
+
+
+class AttachEvidenceTestCase(unittest.TestCase):
+
+    def setUp(self):
+        self.tender_id = "a" * 32
+        self.award_id = "award_id"
+        self.document_id = "document_id"
+        self.get_tender_url = "{host}/api/{version}/tenders/{tender_id}".format(
+            host=PUBLIC_API_HOST, version=API_VERSION, tender_id=self.tender_id,
+        )
+
+    @patch("tasks_utils.tasks.attach_evidence.retry")
+    def test_get_tender_exception(self, retry_mock):
+        retry_mock.side_effect = Retry
+        with patch("tasks_utils.tasks.requests") as requests_mock:
+            requests_mock.get.side_effect = requests.exceptions.ConnectionError
+
+            with self.assertRaises(Retry):
+                attach_evidence(tender_id=self.tender_id, award_id=self.award_id, document_id=self.document_id)
+
+        requests_mock.get.assert_called_once_with(
+            self.get_tender_url,
+            headers={'User-agent': 'prozorro_tasks'},
+            timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
+        )
+
+    @patch("tasks_utils.tasks.attach_evidence.retry")
+    def test_get_tender_bad_status(self, retry_mock):
+        retry_mock.side_effect = Retry
+        with patch("tasks_utils.tasks.requests") as requests_mock:
+            requests_mock.get.return_value = MagicMock(status_code=500, headers={})
+
+            with self.assertRaises(Retry):
+                attach_evidence(tender_id=self.tender_id, award_id=self.award_id, document_id=self.document_id)
+
+        retry_mock.assert_called_once_with(countdown=DEFAULT_RETRY_AFTER)
+
+    def test_award_missing(self):
+        with patch("tasks_utils.tasks.requests") as requests_mock:
+            requests_mock.get.return_value = MagicMock(
+                status_code=200, json=lambda: {"data": {"awards": [], "bids": [], "criteria": []}}
+            )
+
+            attach_evidence(tender_id=self.tender_id, award_id=self.award_id, document_id=self.document_id)
+
+        requests_mock.head.assert_not_called()
+        requests_mock.post.assert_not_called()
+
+    @patch("tasks_utils.tasks.attach_evidence.retry")
+    def test_document_missing_retries(self, retry_mock):
+        retry_mock.side_effect = Retry
+        with patch("tasks_utils.tasks.requests") as requests_mock:
+            requests_mock.get.return_value = MagicMock(
+                status_code=200,
+                json=lambda: {"data": {"awards": [{"id": self.award_id, "documents": []}], "bids": [], "criteria": []}}
+            )
+
+            with self.assertRaises(Retry):
+                attach_evidence(tender_id=self.tender_id, award_id=self.award_id, document_id=self.document_id)
+
+        retry_mock.assert_called_once_with(countdown=DEFAULT_RETRY_AFTER)
+        requests_mock.post.assert_not_called()
+
+    def test_bid_missing(self):
+        tender = _tender_with_requirement_response()
+        tender["bids"] = []
+        with patch("tasks_utils.tasks.requests") as requests_mock:
+            requests_mock.get.return_value = MagicMock(status_code=200, json=lambda: {"data": tender})
+
+            attach_evidence(tender_id=self.tender_id, award_id=self.award_id, document_id=self.document_id)
+
+        requests_mock.head.assert_not_called()
+        requests_mock.post.assert_not_called()
+
+    def test_requirement_response_missing(self):
+        tender = _tender_with_requirement_response()
+        tender["criteria"][0]["classification"]["id"] = "CRITERION.OTHER"
+        with patch("tasks_utils.tasks.requests") as requests_mock:
+            requests_mock.get.return_value = MagicMock(status_code=200, json=lambda: {"data": tender})
+
+            attach_evidence(tender_id=self.tender_id, award_id=self.award_id, document_id=self.document_id)
+
+        requests_mock.head.assert_not_called()
+        requests_mock.post.assert_not_called()
+
+    def test_evidence_already_attached(self):
+        tender = _tender_with_requirement_response(
+            evidences=[{"relatedDocument": {"id": self.document_id}}]
+        )
+        with patch("tasks_utils.tasks.requests") as requests_mock:
+            requests_mock.get.return_value = MagicMock(status_code=200, json=lambda: {"data": tender})
+
+            attach_evidence(tender_id=self.tender_id, award_id=self.award_id, document_id=self.document_id)
+
+        requests_mock.head.assert_not_called()
+        requests_mock.post.assert_not_called()
+
+    def test_success(self):
+        tender = _tender_with_requirement_response()
+        with patch("tasks_utils.tasks.requests") as requests_mock:
+            requests_mock.get.return_value = MagicMock(status_code=200, json=lambda: {"data": tender})
+            requests_mock.head.return_value = MagicMock(cookies={"SERVER_ID": "YOUR_MOMS_LAPTOP"})
+            requests_mock.post.return_value = MagicMock(status_code=201)
+
+            attach_evidence(tender_id=self.tender_id, award_id=self.award_id, document_id=self.document_id)
+
+        evidence_url = (
+            "{host}/api/{version}/tenders/{tender_id}/bids/{bid_id}/requirement_responses/{rr_id}/evidences"
+        ).format(host=API_HOST, version=API_VERSION, tender_id=self.tender_id, bid_id="bid_id", rr_id="rr_id")
+
+        requests_mock.head.assert_called_once_with(
+            evidence_url,
+            timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
+            headers={
+                'Authorization': 'Bearer {}'.format(API_TOKEN),
+                'User-agent': 'prozorro_tasks',
+            }
+        )
+        requests_mock.post.assert_called_once_with(
+            evidence_url,
+            json={"data": {
+                "type": "document",
+                "relatedDocument": {
+                    "id": self.document_id,
+                    "title": "edr.yaml",
+                },
+            }},
+            headers={
+                'Authorization': 'Bearer {}'.format(API_TOKEN),
+                'User-agent': 'prozorro_tasks',
+            },
+            cookies={"SERVER_ID": "YOUR_MOMS_LAPTOP"},
+            timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
+        )
+
+    @patch("tasks_utils.tasks.attach_evidence.retry")
+    def test_post_bad_status(self, retry_mock):
+        retry_mock.side_effect = Retry
+        tender = _tender_with_requirement_response()
+        with patch("tasks_utils.tasks.requests") as requests_mock:
+            requests_mock.get.return_value = MagicMock(status_code=200, json=lambda: {"data": tender})
+            requests_mock.head.return_value = MagicMock(cookies={"SERVER_ID": "YOUR_MOMS_LAPTOP"})
+            requests_mock.post.return_value = MagicMock(status_code=422, text="Unexpected smt", headers={})
+
+            with self.assertRaises(Retry):
+                attach_evidence(tender_id=self.tender_id, award_id=self.award_id, document_id=self.document_id)
+
+        retry_mock.assert_called_once_with(countdown=DEFAULT_RETRY_AFTER)
