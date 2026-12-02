@@ -460,7 +460,9 @@ class DSUploadTestCase(unittest.TestCase):
         )
 
 
-def _tender_with_requirement_response(document_type="registerUSR", evidences=None):
+def _tender_with_requirement_response(document_type="registerUSR", evidences=None, eligible_evidences=None):
+    if eligible_evidences is None:
+        eligible_evidences = [{"title": "", "type": "statement"}]
     return {
         "awards": [{
             "id": "award_id",
@@ -478,7 +480,7 @@ def _tender_with_requirement_response(document_type="registerUSR", evidences=Non
         "criteria": [{
             "classification": {"id": "CRITERION.EXCLUSION.NATIONAL.OTHER"},
             "requirementGroups": [{
-                "requirements": [{"id": "requirement_id"}],
+                "requirements": [{"id": "requirement_id", "eligibleEvidences": eligible_evidences}],
             }],
         }],
     }
@@ -568,6 +570,18 @@ class AttachEvidenceTestCase(unittest.TestCase):
         requests_mock.head.assert_not_called()
         requests_mock.post.assert_not_called()
 
+    def test_requirement_not_eligible_for_statement_evidence(self):
+        tender = _tender_with_requirement_response(
+            eligible_evidences=[{"title": "some doc", "type": "document"}]
+        )
+        with patch("tasks_utils.tasks.requests") as requests_mock:
+            requests_mock.get.return_value = MagicMock(status_code=200, json=lambda: {"data": tender})
+
+            attach_evidence(tender_id=self.tender_id, award_id=self.award_id, document_id=self.document_id)
+
+        requests_mock.head.assert_not_called()
+        requests_mock.post.assert_not_called()
+
     def test_evidence_already_attached(self):
         tender = _tender_with_requirement_response(
             evidences=[{"relatedDocument": {"id": self.document_id}}]
@@ -604,7 +618,7 @@ class AttachEvidenceTestCase(unittest.TestCase):
         requests_mock.post.assert_called_once_with(
             evidence_url,
             json={"data": {
-                "type": "document",
+                "type": "statement",
                 "relatedDocument": {
                     "id": self.document_id,
                     "title": "edr.yaml",
