@@ -16,7 +16,6 @@ from edr_bot.results_db import (
     save_upload_results,
     set_upload_results_attached,
 )
-from tasks_utils.tasks import attach_evidence, EVIDENCE_DOC_TYPE_CLASSIFICATIONS
 from environment_settings import (
     API_HOST, API_TOKEN, PUBLIC_API_HOST, API_VERSION,
     EDR_API_USER, EDR_API_PASSWORD, EDR_API_DIRECT_VERSION,
@@ -417,10 +416,3 @@ def attach_doc_to_tender(self, file_data, data, tender_id, item_name, item_id):
                     uid, tender_id, item_name, item_id),
                     extra={"MESSAGE_ID": "EDR_SET_ATTACHED_RESULTS"}
                 )
-                if item_name == "award" and document_data.get("documentType") in EVIDENCE_DOC_TYPE_CLASSIFICATIONS:
-                    document_id = response.json()["data"]["id"]
-                    attach_evidence.delay(
-                        tender_id=tender_id,
-                        award_id=item_id,
-                        document_id=document_id,
-                    )

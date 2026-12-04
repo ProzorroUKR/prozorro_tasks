@@ -6,10 +6,6 @@ import unittest
 import requests
 
 
-def doc_post_response(status_code, **kwargs):
-    return Mock(status_code=status_code, json=lambda: {"data": {"id": "document_id"}}, **kwargs)
-
-
 class AttachDocTestCase(unittest.TestCase):
 
     @patch("edr_bot.tasks.get_upload_results")
@@ -46,10 +42,9 @@ class AttachDocTestCase(unittest.TestCase):
         attach_doc_to_tender.retry.assert_called_once_with(exc=requests_mock.post.side_effect)
         get_upload_results.assert_called_once_with(attach_doc_to_tender, data, tender_id, item_name, item_id)
 
-    @patch("edr_bot.tasks.attach_evidence")
     @patch("edr_bot.tasks.set_upload_results_attached")
     @patch("edr_bot.tasks.get_upload_results")
-    def test_handle_head_429_response(self, get_upload_results, set_upload_results_attached, attach_evidence_mock):
+    def test_handle_head_429_response(self, get_upload_results, set_upload_results_attached):
         get_upload_results.return_value = None
         file_data, data = {"meta": {"id": 1}, "data": {'test': 3}}, {}
         tender_id, item_name, item_id = "f" * 32, "award", "a" * 32
@@ -60,7 +55,7 @@ class AttachDocTestCase(unittest.TestCase):
                 status_code=429,
                 cookies={'SERVER_ID': server_id}
             )
-            requests_mock.post.return_value = doc_post_response(201)
+            requests_mock.post.return_value = Mock(status_code=201)
             attach_doc_to_tender.retry = Mock(side_effect=Retry)
 
             attach_doc_to_tender(file_data=file_data, data=data,
@@ -86,9 +81,6 @@ class AttachDocTestCase(unittest.TestCase):
         attach_doc_to_tender.retry.assert_not_called()
         get_upload_results.assert_called_once_with(attach_doc_to_tender, data, tender_id, item_name, item_id)
         set_upload_results_attached.assert_called_once_with(data, tender_id, item_name, item_id)
-        attach_evidence_mock.delay.assert_called_once_with(
-            tender_id=tender_id, award_id=item_id, document_id="document_id",
-        )
 
     @patch("edr_bot.tasks.get_upload_results")
     def test_handle_post_429_response(self, get_upload_results):
@@ -173,17 +165,16 @@ class AttachDocTestCase(unittest.TestCase):
             extra={'MESSAGE_ID': 'EDR_ATTACH_DATA_ERROR'}
         )
 
-    @patch("edr_bot.tasks.attach_evidence")
     @patch("edr_bot.tasks.set_upload_results_attached")
     @patch("edr_bot.tasks.get_upload_results")
-    def test_handle_success_post(self, get_upload_results, set_upload_results_attached, attach_evidence_mock):
+    def test_handle_success_post(self, get_upload_results, set_upload_results_attached):
         get_upload_results.return_value = None
         file_data, data = {"meta": {"id": 1}, "data": {'test': 3}}, {'meta': 1, 'data': 2}
         tender_id, item_name, item_id = "f" * 32, "award", "a" * 32
 
         server_id = "e" * 32
         with patch("edr_bot.tasks.requests") as requests_mock:
-            requests_mock.post.return_value = doc_post_response(201)
+            requests_mock.post.return_value = Mock(status_code=201)
             requests_mock.head.return_value = Mock(cookies={'SERVER_ID': server_id})
             attach_doc_to_tender.retry = Mock(side_effect=Retry)
 
@@ -211,15 +202,10 @@ class AttachDocTestCase(unittest.TestCase):
         attach_doc_to_tender.retry.assert_not_called()
         get_upload_results.assert_called_once_with(attach_doc_to_tender, {'data': 2}, tender_id, item_name, item_id)
         set_upload_results_attached.assert_called_once_with({'data': 2}, tender_id, item_name, item_id)
-        attach_evidence_mock.delay.assert_called_once_with(
-            tender_id=tender_id, award_id=item_id, document_id="document_id",
-        )
 
-    @patch("edr_bot.tasks.attach_evidence")
     @patch("edr_bot.tasks.set_upload_results_attached")
     @patch("edr_bot.tasks.get_upload_results")
-    def test_handle_success_file_data_from_db(self, get_upload_results, set_upload_results_attached,
-                                               attach_evidence_mock):
+    def test_handle_success_file_data_from_db(self, get_upload_results, set_upload_results_attached):
 
         file_data, data = {"meta": {"id": 1}, "data": {'test': 3}}, {}
         tender_id, item_name, item_id = "f" * 32, "award", "a" * 32
@@ -228,7 +214,7 @@ class AttachDocTestCase(unittest.TestCase):
 
         server_id = "e" * 32
         with patch("edr_bot.tasks.requests") as requests_mock:
-            requests_mock.post.return_value = doc_post_response(201)
+            requests_mock.post.return_value = Mock(status_code=201)
             requests_mock.head.return_value = Mock(cookies={'SERVER_ID': server_id})
             attach_doc_to_tender.retry = Mock(side_effect=Retry)
 
@@ -256,9 +242,6 @@ class AttachDocTestCase(unittest.TestCase):
         attach_doc_to_tender.retry.assert_not_called()
         get_upload_results.assert_called_once_with(attach_doc_to_tender, data, tender_id, item_name, item_id)
         set_upload_results_attached.assert_called_once_with(data, tender_id, item_name, item_id)
-        attach_evidence_mock.delay.assert_called_once_with(
-            tender_id=tender_id, award_id=item_id, document_id="document_id",
-        )
 
     @patch("edr_bot.tasks.set_upload_results_attached")
     @patch("edr_bot.tasks.get_upload_results")

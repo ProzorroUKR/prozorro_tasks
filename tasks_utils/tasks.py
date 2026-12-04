@@ -1,7 +1,7 @@
 from celery_worker.celery import app, formatter
 from celery.utils.log import get_task_logger
 from environment_settings import (
-    API_HOST, API_TOKEN, API_VERSION, PUBLIC_API_HOST,
+    API_HOST, API_TOKEN, API_VERSION,
     DS_HOST, DS_USER, DS_PASSWORD, CONNECT_TIMEOUT, READ_TIMEOUT, DEFAULT_RETRY_AFTER,
 )
 from tasks_utils.settings import RETRY_REQUESTS_EXCEPTIONS, DEFAULT_HEADERS
@@ -17,11 +17,6 @@ logger = get_task_logger(__name__)
 
 
 ATTACH_DOC_MAX_RETRIES = 100
-
-EVIDENCE_DOC_TYPE_CLASSIFICATIONS = {
-    "register": "CRITERION.EXCLUSION.CONVICTIONS.CORRUPTION",
-    "registerUSR": "CRITERION.EXCLUSION.NATIONAL.OTHER",
-}
 
 
 @app.task(bind=True)
@@ -150,149 +145,3 @@ def attach_doc_to_tender(self, data, tender_id, item_name, item_id, update_exist
                         "File attached uid={} for {} {} {}".format(uid, tender_id, item_name, item_id),
                         extra={"MESSAGE_ID": "SUCCESSFUL_DOC_ATTACHED"}
                     )
-                    if item_name == "award" and data.get("documentType") in EVIDENCE_DOC_TYPE_CLASSIFICATIONS:
-                        document_id = response.json()["data"]["id"]
-                        attach_evidence.delay(
-                            tender_id=tender_id,
-                            award_id=item_id,
-                            document_id=document_id,
-                        )
-
-
-@app.task(bind=True, max_retries=ATTACH_DOC_MAX_RETRIES)
-def attach_evidence(self, tender_id, award_id, document_id):
-    url = "{host}/api/{version}/tenders/{tender_id}".format(
-        host=PUBLIC_API_HOST,
-        version=API_VERSION,
-        tender_id=tender_id,
-    )
-    try:
-        response = requests.get(
-            url,
-            headers=DEFAULT_HEADERS,
-            timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
-        )
-    except RETRY_REQUESTS_EXCEPTIONS as exc:
-        logger.exception(exc, extra={"MESSAGE_ID": "ATTACH_EVIDENCE_GET_TENDER_ERROR"})
-        raise self.retry(exc=exc)
-
-    if response.status_code != 200:
-        logger.error(
-            "Unexpected status code {} while getting tender {}".format(response.status_code, tender_id),
-            extra={"MESSAGE_ID": "ATTACH_EVIDENCE_GET_TENDER_CODE_ERROR", "STATUS_CODE": response.status_code}
-        )
-        raise self.retry(countdown=response.headers.get('Retry-After', DEFAULT_RETRY_AFTER))
-
-    tender = response.json()["data"]
-
-    award = next((a for a in tender.get("awards", []) if a["id"] == award_id), None)
-    if not award:
-        logger.error("Award {} is missed in tender {}".format(award_id, tender_id),
-                     extra={"MESSAGE_ID": "ATTACH_EVIDENCE_AWARD_MISSED"})
-        return
-
-    document = next((d for d in award.get("documents", []) if d["id"] == document_id), None)
-    if not document:
-        logger.warning("Document {} is not yet in award {} documents".format(document_id, award_id),
-                        extra={"MESSAGE_ID": "ATTACH_EVIDENCE_DOCUMENT_MISSED"})
-        raise self.retry(countdown=DEFAULT_RETRY_AFTER)
-
-    classification_id = EVIDENCE_DOC_TYPE_CLASSIFICATIONS[document["documentType"]]
-
-    bid = next((b for b in tender.get("bids", []) if b["id"] == award["bid_id"]), None)
-    if not bid:
-        logger.error("Bid {} is missed in tender {}".format(award["bid_id"], tender_id),
-                     extra={"MESSAGE_ID": "ATTACH_EVIDENCE_BID_MISSED"})
-        return
-
-    requirement_classifications = {}
-    statement_evidence_requirement_ids = set()
-    for criterion in tender.get("criteria", []):
-        criterion_classification_id = (criterion.get("classification") or {}).get("id")
-        for group in criterion.get("requirementGroups", []):
-            for requirement in group.get("requirements", []):
-                requirement_classifications[requirement["id"]] = criterion_classification_id
-                if any(
-                    evidence.get("type") == "statement"
-                    for evidence in (requirement.get("eligibleEvidences") or [])
-                ):
-                    statement_evidence_requirement_ids.add(requirement["id"])
-
-    requirement_responses = [
-        rr for rr in bid.get("requirementResponses", [])
-        if requirement_classifications.get(rr["requirement"]["id"]) == classification_id
-        and rr["requirement"]["id"] in statement_evidence_requirement_ids
-    ]
-    if not requirement_responses:
-        logger.warning(
-            "No requirementResponse with eligible statement evidence for classification {} in bid {}".format(
-                classification_id, bid["id"]
-            ), extra={"MESSAGE_ID": "ATTACH_EVIDENCE_REQUIREMENT_RESPONSE_MISSED"}
-        )
-        return
-
-    for requirement_response in requirement_responses:
-        if any((e.get("relatedDocument") or {}).get("id") == document_id
-               for e in (requirement_response.get("evidences") or [])):
-            logger.info("Evidence for document {} is already attached".format(document_id),
-                        extra={"MESSAGE_ID": "ATTACH_EVIDENCE_ALREADY_ATTACHED"})
-            continue
-
-        evidence_url = (
-            "{host}/api/{version}/tenders/{tender_id}/bids/{bid_id}"
-            "/requirement_responses/{rr_id}/evidences"
-        ).format(
-            host=API_HOST,
-            version=API_VERSION,
-            tender_id=tender_id,
-            bid_id=bid["id"],
-            rr_id=requirement_response["id"],
-        )
-        try:
-            head_response = requests.head(
-                evidence_url,
-                timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
-                headers={
-                    'Authorization': 'Bearer {}'.format(API_TOKEN),
-                    **DEFAULT_HEADERS,
-                }
-            )
-        except RETRY_REQUESTS_EXCEPTIONS as exc:
-            logger.exception(exc, extra={"MESSAGE_ID": "ATTACH_EVIDENCE_HEAD_ERROR"})
-            raise self.retry(exc=exc)
-
-        try:
-            post_response = requests.post(
-                evidence_url,
-                json={"data": {
-                    "type": "statement",
-                    "relatedDocument": {
-                        "id": document_id,
-                        "title": document.get("title"),
-                    },
-                }},
-                headers={
-                    'Authorization': 'Bearer {}'.format(API_TOKEN),
-                    **DEFAULT_HEADERS,
-                },
-                cookies=head_response.cookies,
-                timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
-            )
-        except RETRY_REQUESTS_EXCEPTIONS as exc:
-            logger.exception(exc, extra={"MESSAGE_ID": "ATTACH_EVIDENCE_POST_ERROR"})
-            raise self.retry(exc=exc)
-
-        if post_response.status_code != 201:
-            logger.error(
-                "Unsuccessful status code while attaching evidence {}: {} {}".format(
-                    document_id, post_response.status_code, post_response.text
-                ), extra={"MESSAGE_ID": "ATTACH_EVIDENCE_POST_STATUS_ERROR", "STATUS_CODE": post_response.status_code}
-            )
-            raise self.retry(countdown=post_response.headers.get('Retry-After', DEFAULT_RETRY_AFTER))
-
-        logger.info(
-            "Attached evidence for document {} to requirementResponse {}".format(
-                document_id, requirement_response["id"]
-            ),
-            extra={"MESSAGE_ID": "ATTACH_EVIDENCE_SUCCESS"}
-        )
